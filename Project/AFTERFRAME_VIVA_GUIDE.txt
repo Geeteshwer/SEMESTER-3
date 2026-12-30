@@ -1,0 +1,758 @@
+================================================================================
+AFTERFRAME: COMPLETE TECHNICAL DOCUMENTATION, ARCHITECTURE & VIVA PREPARATION GUIDE
+================================================================================
+
+TABLE OF CONTENTS
+-----------------
+1. Startup Flow
+2. Frontend Architecture
+3. Movie Search Flow
+4. TMDB API Analysis
+5. Gemini AI / The Projectionist Flow
+6. Supabase & Database Architecture
+7. Authentication Flow
+8. Film Club Flow
+9. Recommendation Flow
+10. Where to Watch (JustWatch Integration)
+11. API Security & Environment Variables
+12. Important React & Web Concepts
+13. Important Database Concepts
+14. Top 15 Files You MUST Understand
+15. Top 20 Functions You MUST Understand
+16. Hands-On Practice Tasks (Easiest to Hardest)
+17. College Viva Preparation (30 Questions & Answers)
+18. Two-Day Prioritized Learning Roadmap
+19. Final One-Page Viva Cheat Sheet
+
+
+================================================================================
+1. STARTUP FLOW [MUST KNOW]
+================================================================================
+
+When you run `npm run dev` in the terminal:
+
+1. COMMAND EXECUTION (package.json)
+   - npm runs: "dev": "vinext dev"
+   
+2. FRAMEWORK COMPILATION (Vinext + Vite)
+   - Vinext is a Vite-powered server-side rendering framework that emulates Next.js
+     App Router conventions (Server Components, layout nesting, route handlers).
+   - vite.config.ts loads:
+     * vinext() plugin
+     * @cloudflare/vite-plugin with entry `vinext/server/fetch-handler`
+     * tailwindcss() via PostCSS
+   - Starts development server on http://localhost:3000
+
+3. REQUEST ARRIVAL AT ROOT ROUTE (/)
+   - The browser sends a GET request to http://localhost:3000/
+   - Vinext's file-system router matches `app/layout.tsx` and `app/page.tsx`.
+
+4. ROOT LAYOUT (app/layout.tsx)
+   - Executes server component RootLayout({ children }).
+   - Injects Google Fonts (Geist Sans and Geist Mono variables).
+   - Imports app/globals.css for dark-theme styling, film grain, and animations.
+   - Renders <html>, <head>, and <body> wrapping children.
+
+5. SERVER COMPONENT ROUTE (app/page.tsx)
+   - Runs Page({ searchParams }) on the server.
+   - Checks if searchParams contains ?movie= or ?club=
+   - Runs generateMetadata() to fetch movie details from TMDB on the server for
+     OpenGraph/SEO tags.
+   - Renders <HomeClient initialMovieId={...} initialClubCode={...} />.
+
+6. CLIENT MOUNTING (app/home-client.tsx)
+   - HomeClient mounts in browser.
+   - Runs useEffect(() => { refresh() }, [refresh]) to fetch user session and
+     social data from /api/social.
+   - Runs useEffect debounced fetch for the movie catalog from /api/catalog.
+
+
+================================================================================
+2. FRONTEND ARCHITECTURE [MUST KNOW]
+================================================================================
+
+- ROOT SHELL: app/layout.tsx
+- SERVER ENTRY PAGES:
+  * app/page.tsx -> Main page (loads HomeClient)
+  * app/m/[id]/page.tsx -> Individual movie page (SSR metadata + HomeClient modal)
+  * app/u/[id]/page.tsx -> Public user profile shelf (SSR from Supabase)
+- MAIN CLIENT COMPONENT: app/home-client.tsx
+  * Holds application state using useState (tab, search query, catalog, dialogs, etc.)
+  * Controls 5 main views:
+    1. 'discover'  -> Catalog search, genre filters, marquee, AI projectionist CTA
+    2. 'public'    -> Global community reviews visible to everyone
+    3. 'community' -> Private film club reviews & club management
+    4. 'watchlist' -> Saved movies for the logged-in user
+    5. 'messages'  -> Personalized movie recommendation inbox
+- REUSABLE UI PRIMITIVES:
+  * components/afterframe/auth-form.tsx (Email/pass & Google OAuth tabs)
+  * components/ui/dialog.tsx (Modals for movie details, AI chat, send film, profile)
+  * components/ui/tabs.tsx (Tab navigation & genre filters)
+  * components/ui/toggle.tsx (Like button & public review toggle)
+  * components/ui/radio-group.tsx (Star rating & theatre verdict selection)
+- CUSTOM HOOKS:
+  * hooks/use-mobile.ts (Detects viewport < 768px via window.matchMedia)
+- STATE & CONTEXT:
+  * No React Context or Redux used. State is centralized in HomeClient and
+    synchronized with server endpoints (/api/social, /api/auth, /api/catalog).
+
+
+================================================================================
+3. MOVIE SEARCH FLOW [MUST KNOW]
+================================================================================
+
+Trace from typing a letter to rendering movie cards:
+
+1. User types "Interstellar" in the search input on the Discover tab (app/home-client.tsx).
+2. onChange fires:
+   setQuery(e.target.value);
+   setGenre('All films');
+   setPage(1);
+3. useEffect hook (app/home-client.tsx, line 79) observes [query, page, genre]:
+   - Starts a 250ms debounce timer (setTimeout).
+   - If user continues typing, clearTimeout cancels the pending request.
+   - Once paused for 250ms, setLoading(true) runs and calls:
+     fetch(`/api/catalog?q=${encodeURIComponent(query)}&genre=...&page=1`, { signal: ac.signal })
+4. Server endpoint app/api/catalog/route.ts receives GET request:
+   - Reads TMDB_READ_TOKEN using secret('TMDB_READ_TOKEN').
+   - Calls catalogUrl(q, genre, page) from lib/catalog.ts.
+5. lib/catalog.ts constructs URL:
+   - https://api.themoviedb.org/3/search/movie?query=Interstellar&language=en-US&page=1&include_adult=false
+6. Server sends request to TMDB with header `Authorization: Bearer <TMDB_TOKEN>`.
+7. TMDB returns JSON results array.
+8. app/api/catalog/route.ts transforms each movie via catalogMovie(m) from lib/catalog.ts:
+   - Extracts: id, title, year, genre, poster URL (w500), overview.
+   - Returns { mode: 'live', pages: total_pages, movies: [...] }.
+9. HomeClient receives JSON response:
+   - Calls setCatalog(d.movies), setMode(d.mode), setPages(d.pages), setLoading(false).
+10. UI updates:
+    - visible.map(card) renders an <article className="movie-card"> for each film.
+
+
+================================================================================
+4. TMDB API ANALYSIS [MUST KNOW]
+================================================================================
+
+FILES INTERACTING WITH TMDB:
+1. lib/catalog.ts               -> URL builder and response parser
+2. app/api/catalog/route.ts     -> Main catalog and search endpoint
+3. app/api/catalog/providers/route.ts -> Streaming availability & release dates
+4. app/api/chat/route.ts        -> searchTMDB() helper to hydrate AI recommendations
+5. app/page.tsx                 -> generateMetadata() for dynamic OpenGraph tags
+6. app/m/[id]/page.tsx          -> generateMetadata() for movie share URLs
+
+ENDPOINTS USED:
+- GET /3/search/movie
+  * Parameters: query, page, language, include_adult
+  * Used for: Keyword searching from input box
+- GET /3/movie/popular
+  * Parameters: page, language
+  * Used for: Default discover tab shelf
+- GET /3/movie/now_playing
+  * Parameters: page, region=IN
+  * Used for: 'Now Playing' in Indian theatres
+- GET /3/movie/upcoming
+  * Parameters: page, region=IN
+  * Used for: 'Coming Soon' in Indian theatres
+- GET /3/discover/movie
+  * Parameters: with_genres (e.g. 878 for Sci-Fi), watch_region=IN
+  * Used for: Genre filters & 'Available to Stream'
+- GET /3/movie/{id}/watch/providers
+  * Used for: Streaming & rental providers (powered by JustWatch)
+- GET /3/movie/{id}/release_dates
+  * Used for: Theatrical vs Digital release dates in India
+- GET /3/movie/{id}
+  * Used for: Movie title, overview, poster for social metadata
+
+
+================================================================================
+5. GEMINI AI / THE PROJECTIONIST FLOW [MUST KNOW]
+================================================================================
+
+THE PROJECTIONIST:
+An AI movie companion that recommends films based on mood without spoiling plots.
+
+COMPLETE LIFECYCLE:
+1. User clicks a mood button (e.g., "A beautiful heartbreak") or types in chat dialog.
+2. ask(text) in app/home-client.tsx appends user message to chat state.
+3. Client sends POST to /api/chat with { messages: [...] }.
+4. app/api/chat/route.ts checks origin and verifies authentication (getSession()).
+5. Calls generateReply() in lib/gemini.ts:
+   - Uses model: gemini-3.5-flash-lite
+   - System instruction:
+     "You are the Projectionist, a warm, thoughtful movie companion. Recommend 2-3 real
+      movies with their release year and a specific reason matching the mood... Wrap
+      recommendations like: [[Movie Title (Year)]]."
+6. SECOND GEMINI CALL (Entity Extraction):
+   - extractMovies() in app/api/chat/route.ts calls Gemini with:
+     responseMimeType: 'application/json'
+     Prompt: "Extract movie recommendations from the text. Return a JSON array of
+     objects with 'title' (string) and 'year' (number)..."
+7. PARALLEL TMDB LOOKUP:
+   - For each extracted movie, searchTMDB(title, year, token) runs in parallel
+     via Promise.all().
+   - Raced against a 6-second timeout promise (Promise.race) so slow lookups do
+     not freeze the response.
+8. Response sent back: { text: cleanText(rawText), movies: [...] }.
+9. UI displays the conversational assistant bubble AND rich interactive movie cards
+   with posters, overview, and quick Save/Recommend buttons.
+
+
+================================================================================
+6. SUPABASE & DATABASE ARCHITECTURE [MUST KNOW]
+================================================================================
+
+DATABASE ENGINE: PostgreSQL on Supabase
+MIGRATION FILES:
+- supabase/migrations/202609080001_afterframe.sql
+- supabase/migrations/202609090002_public_reviews.sql
+
+TABLES & RELATIONSHIPS:
+
+1. public.profiles
+   - id: uuid (PK, references auth.users(id) ON DELETE CASCADE)
+   - username: text (1-60 chars)
+   - avatar_url: text
+   - created_at: timestamptz
+   * Trigger afterframe_auth_profile automatically creates a profile when a user signs up.
+
+2. public.clubs
+   - id: uuid (PK, default gen_random_uuid())
+   - name: text (1-100 chars)
+   - created_by: uuid (FK -> profiles.id)
+   - join_code: uuid (unique invite code)
+   - created_at: timestamptz
+
+3. public.memberships
+   - club_id: uuid (FK -> clubs.id ON DELETE CASCADE)
+   - user_id: uuid (FK -> profiles.id ON DELETE CASCADE)
+   - PRIMARY KEY (club_id, user_id)
+
+4. public.reviews
+   - id: uuid (PK)
+   - user_id: uuid (FK -> profiles.id ON DELETE CASCADE)
+   - movie_id: bigint
+   - movie_title: text
+   - poster_url: text
+   - rating: smallint (1 to 5)
+   - review_text: text (max 3000 chars)
+   - theatre_worthy: boolean
+   - screen_verdict: text ('', 'theatre', 'home', 'either')
+   - liked: boolean (default false)
+   - is_public: boolean (default false)
+   - movie: jsonb
+   - UNIQUE (user_id, movie_id) -> One review per user per movie.
+
+5. public.recommendations
+   - id: uuid (PK)
+   - club_id: uuid (FK -> clubs.id)
+   - sender_id: uuid (FK -> profiles.id)
+   - receiver_id: uuid (FK -> profiles.id)
+   - movie_id: bigint
+   - movie_title: text, poster_url: text, movie: jsonb
+   - note: text (1-3000 chars)
+   - is_read: boolean (default false)
+   - CHECK (sender_id <> receiver_id)
+
+6. public.watchlist
+   - user_id: uuid (FK -> profiles.id ON DELETE CASCADE)
+   - movie_id: bigint
+   - movie: jsonb
+   - PRIMARY KEY (user_id, movie_id)
+
+ROW LEVEL SECURITY (RLS) POLICIES:
+- profiles_read: User can read own profile OR profiles of members who share a club.
+- reviews_read: User can read own reviews, reviews from club peers, OR reviews where is_public = true.
+- recommendations_read: User can only read recommendations in clubs they belong to.
+- recommendations_insert: Enforces sender_id = auth.uid() and recipient belongs to the club.
+- recommendations_read_receipt: Only recipient can update is_read = true.
+
+
+================================================================================
+7. AUTHENTICATION FLOW [MUST KNOW]
+================================================================================
+
+1. SIGNUP / LOGIN FORM (components/afterframe/auth-form.tsx)
+   - User inputs email, password, and (for signup) username.
+   - Form sends POST to /api/auth with action: 'login' or 'signup'.
+
+2. API AUTH ROUTE (app/api/auth/route.ts)
+   - Validates input length and email structure.
+   - For login: calls Supabase /auth/v1/token?grant_type=password.
+   - For signup: calls Supabase /auth/v1/signup with username metadata.
+   - Automatically generates profile in public.profiles via PostgreSQL trigger.
+
+3. COOKIE-BASED SESSION MANAGEMENT (lib/supabase.ts)
+   - Stores session using two HttpOnly cookies:
+     * afterframe_access: Supabase JWT access token (short-lived, maxAge: expires_in)
+     * afterframe_refresh: Refresh token (long-lived, maxAge: 30 days)
+   - Flags: HttpOnly: true, SameSite: 'lax', Secure in production, Path: '/'.
+
+4. SESSION RESOLUTION & AUTO-REFRESH (lib/supabase.ts -> getSession())
+   - Checks afterframe_access cookie against Supabase /auth/v1/user.
+   - If expired, automatically reads afterframe_refresh and calls:
+     /auth/v1/token?grant_type=refresh_token
+   - Rotates new tokens back into cookies and returns active session.
+
+5. LOGOUT
+   - User clicks Sign out.
+   - POST to /api/auth with action: 'logout'.
+   - Calls Supabase /auth/v1/logout and deletes both cookies via clearSession().
+
+
+================================================================================
+8. FILM CLUB FLOW [MUST KNOW]
+================================================================================
+
+1. CREATE CLUB:
+   - User enters club name on "My Clubs" tab.
+   - mutate({ action: 'createClub', name: clubName }) sends POST to /api/social.
+   - Calls Supabase stored procedure: rpc/create_film_club.
+   - Database creates club, generates join_code (UUID), and inserts user into memberships.
+
+2. INVITE CODE:
+   - Creator clicks "Copy" next to the invite code:
+     copyLink(`/?club=${c.join_code}`)
+
+3. JOIN CLUB:
+   - Friend opens link or enters code into "Paste a club code".
+   - mutate({ action: 'joinClub', code: clubCode }) sends POST to /api/social.
+   - Calls Supabase stored procedure: rpc/join_film_club.
+   - Inserts row into public.memberships(club_id, user_id).
+
+4. CLUB CONTENT ACCESS:
+   - Once membership exists, PostgreSQL RLS function shares_club(id) evaluates to TRUE.
+   - Automatically unlocks reviews, member profiles, and direct recommendations.
+
+
+================================================================================
+9. RECOMMENDATION FLOW [MUST KNOW]
+================================================================================
+
+1. User clicks "Recommend" on a film card or review.
+2. Dialog opens (dialog === 'send') pre-filled with film data.
+3. User selects a shared club; recipient dropdown automatically filters to members
+   of that club:
+   people.filter(p => social.memberships.some(m => m.club_id === clubId && m.user_id === p.id))
+4. User enters a note and submits.
+5. POST /api/social with action: 'recommend'.
+6. Inserts into public.recommendations table.
+7. Recipient opens "Inbox" tab (topbar displays unread indicator dot).
+8. Recipient clicks "Mark as read" -> POST /api/social with action: 'markRead'.
+9. Updates is_read = true in database.
+
+
+================================================================================
+10. WHERE TO WATCH (JUSTWATCH INTEGRATION) [SHOULD KNOW]
+================================================================================
+
+- Movie availability is powered by JustWatch via TMDB.
+- When opening movie details, app/home-client.tsx calls:
+  GET /api/catalog/providers?id=<movie_id>
+- app/api/catalog/providers/route.ts calls two TMDB endpoints in parallel:
+  1. /3/movie/{id}/watch/providers
+  2. /3/movie/{id}/release_dates
+- Aggregates provider data for region 'IN' (India):
+  * Flatrate streaming (Netflix, Prime Video, Disney+ Hotstar)
+  * Free & Ad-supported services
+  * Rent & Buy platforms
+- Checks release dates to see if movie is "Now in theatres" or "Coming digitally".
+- Returns status text (e.g. "Streaming on Prime Video", "Now in theatres"),
+  provider logo badges, and deep-link to JustWatch with mandatory attribution.
+
+
+================================================================================
+11. API SECURITY & ENVIRONMENT VARIABLES [MUST KNOW]
+================================================================================
+
+- BACKEND-FOR-FRONTEND (BFF) PATTERN:
+  Client never calls TMDB, Gemini, or raw Supabase directly with secrets.
+  Browser -> Internal API Routes (/api/*) -> External APIs.
+- ENVIRONMENT SECRETS (lib/server.ts):
+  * TMDB_READ_TOKEN
+  * GEMINI_API_KEY
+  * SUPABASE_URL & SUPABASE_PUBLISHABLE_KEY
+- ORIGIN VERIFICATION:
+  API routes check: request.headers.get('origin') === new URL(request.url).origin
+  Rejects unauthorized cross-origin forged requests.
+- GIT SECURITY:
+  .env is ignored by .git; only .env.example with placeholder keys is committed.
+
+
+================================================================================
+12. IMPORTANT REACT & WEB CONCEPTS IN THIS CODEBASE [MUST KNOW]
+================================================================================
+
+1. useState (app/home-client.tsx:16)
+   - Central state store for active tab, query, movie catalog, dialog open/close,
+     star ratings, and form fields.
+
+2. useEffect (app/home-client.tsx:79)
+   - Debounces movie search queries by 250ms with setTimeout and AbortController.
+   - Polls inbox every 12 seconds when on the 'messages' tab (line 80).
+   - Observes viewport intersection for scroll-reveal animations (line 21).
+
+3. props (app/page.tsx:50 & components/afterframe/auth-form.tsx:5)
+   - Page passes initialMovieId and initialClubCode to HomeClient.
+   - AuthForm receives callback onAuthenticated: () => Promise<void>.
+
+4. Components (components/afterframe/auth-form.tsx)
+   - Encapsulates authentication forms and tab switching.
+
+5. Event Handlers (app/home-client.tsx)
+   - onChange on input elements, onClick on buttons, onSubmit on forms.
+
+6. Conditional Rendering (app/home-client.tsx:97-101)
+   - Renders tab views based on active tab state (tab === 'discover', etc.).
+
+7. map() for Lists & Keys (app/home-client.tsx:98)
+   - visible.map(card) maps movie arrays to JSX elements with unique key={m.id}.
+
+8. Controlled Forms (app/home-client.tsx:104)
+   - Review form captures rating, liked status, verdict, and body text with
+     e.preventDefault() to handle submission via fetch without page reload.
+
+9. async/await & fetch (app/home-client.tsx:82)
+   - Non-blocking asynchronous network requests with JSON serialization.
+
+10. Custom Hook (hooks/use-mobile.ts)
+    - useIsMobile() listens to window.matchMedia('(max-width: 767px)').
+
+
+================================================================================
+13. IMPORTANT DATABASE CONCEPTS IN AFTERFRAME [MUST KNOW]
+================================================================================
+
+- SELECT: userData(session, 'reviews?select=*&order=created_at.desc')
+- INSERT: Inserting rows into public.recommendations and public.watchlist
+- UPDATE / UPSERT: reviews?on_conflict=user_id,movie_id with Prefer: resolution=merge-duplicates
+- DELETE: Removing films from watchlist via DELETE method on PostgREST
+- FOREIGN KEYS: References profiles(id) ON DELETE CASCADE
+- COMPOSITE PRIMARY KEYS: (club_id, user_id) on memberships; (user_id, movie_id) on watchlist
+- ROW LEVEL SECURITY: Declared with CREATE POLICY ... USING (...) WITH CHECK (...)
+
+
+================================================================================
+14. TOP 15 FILES YOU MUST UNDERSTAND [MUST KNOW]
+================================================================================
+
+1. app/home-client.tsx
+   - Purpose: Main interactive client component.
+   - Understand: State variables, tab switching, dialog modals, search debounce.
+
+2. app/api/social/route.ts
+   - Purpose: Social and user data API route.
+   - Understand: GET gathers social bundle; POST routes actions (review, save, recommend, clubs).
+
+3. lib/supabase.ts
+   - Purpose: Supabase client, JWT session manager, cookie handling.
+   - Understand: getSession(), setSession(), userData(), authRequest().
+
+4. app/api/chat/route.ts
+   - Purpose: The Projectionist AI route.
+   - Understand: Gemini generation, entity extraction, TMDB parallel lookup.
+
+5. lib/gemini.ts
+   - Purpose: Gemini prompt and client caller.
+   - Understand: instructions prompt, generateReply(), validateMessages().
+
+6. app/api/catalog/route.ts
+   - Purpose: Movie search and catalog API.
+   - Understand: Query parameters, TMDB token reading, fallback curated mode.
+
+7. lib/catalog.ts
+   - Purpose: TMDB URL builder and movie object mapper.
+   - Understand: catalogUrl(), catalogMovie(), genreIds map.
+
+8. app/api/catalog/providers/route.ts
+   - Purpose: JustWatch streaming availability & India release dates.
+   - Understand: Watch provider aggregation and status text generation.
+
+9. supabase/migrations/202609080001_afterframe.sql
+   - Purpose: Database schema and RLS policies.
+   - Understand: Tables, helper functions (shares_club), RLS policies.
+
+10. app/api/auth/route.ts
+    - Purpose: Auth API endpoint.
+    - Understand: Login, signup, logout, OAuth session handler.
+
+11. components/afterframe/auth-form.tsx
+    - Purpose: Sign in / sign up UI dialog.
+    - Understand: Form state, Google button, authentication callback.
+
+12. lib/server.ts
+    - Purpose: Server secret reader and error utility.
+    - Understand: secret() helper for Cloudflare Workers env.
+
+13. app/page.tsx
+    - Purpose: Root page server entry point.
+    - Understand: Dynamic searchParams, generateMetadata(), rendering HomeClient.
+
+14. app/u/[id]/page.tsx
+    - Purpose: Public user profile shelf.
+    - Understand: PostgREST fetch for public reviews, revalidation cache.
+
+15. lib/movies.ts
+    - Purpose: 8 curated fallback films.
+    - Understand: Movie type definition, offline fallback data.
+
+
+================================================================================
+15. TOP 20 FUNCTIONS YOU MUST UNDERSTAND [MUST KNOW]
+================================================================================
+
+1.  HomeClient            -> app/home-client.tsx:15 (Main UI shell)
+2.  refresh               -> app/home-client.tsx:17 (Reloads user social state)
+3.  mutate                -> app/home-client.tsx:82 (Dispatches POST to /api/social)
+4.  ask                   -> app/home-client.tsx:91 (Sends user prompt to AI Projectionist)
+5.  detail                -> app/home-client.tsx:89 (Opens movie detail modal)
+6.  save                  -> app/home-client.tsx:88 (Toggles watchlist save)
+7.  sendMovie             -> app/home-client.tsx:90 (Opens send recommendation dialog)
+8.  GET (catalog)         -> app/api/catalog/route.ts:4 (Search & browse movies)
+9.  catalogUrl            -> lib/catalog.ts:2 (Constructs TMDB endpoints)
+10. catalogMovie          -> lib/catalog.ts:30 (Transforms TMDB movie payload)
+11. POST (chat)           -> app/api/chat/route.ts:75 (AI chat coordinator)
+12. generateReply         -> lib/gemini.ts:12 (Calls Google Gemini API)
+13. extractMovies         -> app/api/chat/route.ts:10 (Fast AI JSON entity extraction)
+14. searchTMDB            -> app/api/chat/route.ts:37 (Looks up individual movie on TMDB)
+15. GET (social)          -> app/api/social/route.ts:7 (Gathers user profiles, clubs, reviews)
+16. POST (social)         -> app/api/social/route.ts:12 (Executes user reviews & club actions)
+17. getSession            -> lib/supabase.ts:9 (Validates or refreshes session cookies)
+18. userData              -> lib/supabase.ts:11 (Calls Supabase PostgREST with user JWT)
+19. authRequest           -> lib/supabase.ts:6 (Calls Supabase Auth API)
+20. reviewInput           -> lib/review.ts:2 (Validates star rating and review input)
+
+
+================================================================================
+16. HANDS-ON PRACTICE TASKS [SHOULD KNOW]
+================================================================================
+
+TASK 1: Change a UI Element (Extremely Easy)
+- Goal: Add a new mood button to the Projectionist card on Discover tab.
+- Inspect: app/home-client.tsx line 97.
+- Action: Add 'Late-night neon noir' to the mood-list array:
+  ['A beautiful heartbreak', 'Mind-bending', 'A comfort watch', 'Late-night neon noir']
+- Result: New button appears; clicking it launches chat with that prompt.
+
+TASK 2: Add a New Genre Filter (Easy)
+- Goal: Add an "Animation" genre filter tab.
+- Inspect: lib/catalog.ts line 1 and app/home-client.tsx line 98.
+- Action:
+  1. Add `Animation: 16` to genreIds in lib/catalog.ts.
+  2. Add 'Animation' to the TabsList array in app/home-client.tsx.
+- Result: Clicking "Animation" fetches animated films from TMDB via discover.
+
+TASK 3: Modify an API Request (Medium)
+- Goal: Change default theatrical release schedule from India to another country.
+- Inspect: lib/catalog.ts lines 14-16.
+- Action: Change `url.searchParams.set('region', 'IN')` to `'US'` or `'GB'`.
+- Result: Now Playing and Coming Soon tabs reflect releases in that region.
+
+TASK 4: Modify AI Projectionist Behavior (Medium)
+- Goal: Instruct the Projectionist to prioritize indie cinema.
+- Inspect: lib/gemini.ts line 3.
+- Action: Modify `instructions` string:
+  "You are the Projectionist... Give 3-4 hidden indie gems with reasons..."
+- Result: Gemini chat recommendations favor independent films.
+
+TASK 5: Add a Small Database Feature (Hard)
+- Goal: Sort community reviews under a movie modal by highest rating.
+- Inspect: app/home-client.tsx line 92.
+- Action: Add .sort((a, b) => b.rating - a.rating) to selectedReviews.
+- Result: 5-star reviews display at the top of the community review list.
+
+
+================================================================================
+17. COLLEGE VIVA PREPARATION: 30 TARGETED QUESTIONS & ANSWERS
+================================================================================
+
+--- 10 EASY QUESTIONS ---
+
+Q1: What is Afterframe, and what problem does it solve?
+Student Answer: "Afterframe is a cinema social web app where users discover movies via TMDB, get AI recommendations from a companion called the Projectionist, and create private film clubs to share reviews and recommendations with friends."
+Technical Follow-up: "It solves algorithm fatigue by combining live catalog data with AI mood matching and private, club-isolated social reviews protected by Row Level Security."
+
+Q2: What frontend framework is used in this project?
+Student Answer: "It uses React 19 with Vinext, which runs Next.js App Router patterns on top of Vite and Cloudflare Workers."
+Technical Follow-up: "Vinext provides Server Components and file-system routing while building with Vite for fast HMR and edge deployment."
+
+Q3: Where does the movie data come from?
+Student Answer: "From the The Movie Database (TMDB) API, with a curated fallback list of 8 movies in lib/movies.ts."
+Technical Follow-up: "Catalog queries use /search/movie and /discover/movie. Streaming availability is retrieved from TMDB's /watch/providers endpoint powered by JustWatch."
+
+Q4: What database does this project use?
+Student Answer: "PostgreSQL hosted on Supabase."
+Technical Follow-up: "Access is mediated by Supabase's PostgREST REST API and protected using PostgreSQL Row Level Security (RLS) policies."
+
+Q5: How does the AI feature work in simple words?
+Student Answer: "The user describes a mood to the Projectionist. The message goes to Google Gemini via a server route, and Gemini recommends 2-3 films with reasons."
+Technical Follow-up: "A fast secondary Gemini extraction call parses the recommended movie titles into JSON, which the server hydrates in parallel with posters from TMDB."
+
+Q6: What is the "Theatre Verdict" feature?
+Student Answer: "It lets viewers separate film quality from screen suitability: 'Theatre-worthy', 'Better at home', or 'Either screen'."
+Technical Follow-up: "Stored as screen_verdict in public.reviews, acknowledging that a great movie might still be better enjoyed at home, or a visual spectacle demands a cinema ticket."
+
+Q7: Where are API keys stored, and are they visible to users?
+Student Answer: "They are stored in environment variables on the server in .env and are never exposed to the browser."
+Technical Follow-up: "The client only calls internal API routes (/api/*), which read keys via Cloudflare Workers env and call external APIs server-to-server."
+
+Q8: What happens if the TMDB API is offline or has no key?
+Student Answer: "The app falls back to curated mode with 8 preloaded films from lib/movies.ts."
+Technical Follow-up: "In app/api/catalog/route.ts, if !token, it filters lib/movies.ts and returns { mode: 'curated', movies: [...] }."
+
+Q9: How do film clubs work?
+Student Answer: "A user creates a club, gets an invite code, and shares it with friends. Joining with the code allows members to see each other's reviews and send recommendations."
+Technical Follow-up: "Clubs and memberships are tracked in public.clubs and public.memberships. PostgreSQL RLS policies dynamically unlock reviews for members who share a club."
+
+Q10: What is the purpose of app/layout.tsx?
+Student Answer: "It is the root layout that wraps all pages with HTML tags, loads Google Fonts, and imports the global stylesheet."
+Technical Follow-up: "It injects --font-geist-sans and --font-geist-mono CSS variables and sets default SEO metadata."
+
+
+--- 10 MEDIUM QUESTIONS ---
+
+Q11: Explain how session management works without third-party client SDKs.
+Student Answer: "We manage sessions through two HttpOnly cookies: afterframe_access and afterframe_refresh."
+Technical Follow-up: "In lib/supabase.ts, when a user signs in, the Supabase JWT and refresh token are stored in secure cookies. getSession() reads the cookie, verifies it with Supabase Auth, and refreshes it automatically if expired."
+
+Q12: Why are session cookies set to HttpOnly?
+Student Answer: "So that client JavaScript cannot access them, preventing cross-site scripting (XSS) attacks from stealing tokens."
+Technical Follow-up: "Additionally, SameSite: 'lax' and Secure in production protect against CSRF and network sniffing."
+
+Q13: How does search debouncing work in app/home-client.tsx?
+Student Answer: "A 250ms timer waits until the user pauses typing before sending an API request."
+Technical Follow-up: "Inside useEffect, a setTimeout waits 250ms before calling /api/catalog. Typing another character calls clearTimeout and aborts the previous request via AbortController."
+
+Q14: Explain the difference between app/page.tsx and app/home-client.tsx.
+Student Answer: "page.tsx is a Server Component that generates dynamic SEO metadata, while home-client.tsx is a Client Component with 'use client' handling user interactions."
+Technical Follow-up: "page.tsx resolves search parameters on the server to inject OpenGraph tags for rich link previews, then passes IDs as props to <HomeClient />."
+
+Q15: What is the purpose of the watchlist composite primary key?
+Student Answer: "The primary key is (user_id, movie_id), which prevents saving the same movie twice."
+Technical Follow-up: "It enforces database-level uniqueness. PostgREST uses resolution=ignore-duplicates for idempotent saves."
+
+Q16: How does the AI Projectionist return rich movie cards instead of just plain text?
+Student Answer: "A second Gemini call parses the AI's reply and extracts movie titles and years into JSON, which is then looked up on TMDB."
+Technical Follow-up: "extractMovies() asks Gemini with responseMimeType: 'application/json' to output [{title, year}]. The server runs searchTMDB in parallel via Promise.all() to fetch TMDB poster URLs."
+
+Q17: What is the role of AbortController in this project?
+Student Answer: "It cancels in-flight fetch requests if the user keeps typing or navigates away."
+Technical Follow-up: "Passing signal: ac.signal to fetch() aborts pending HTTP sockets on the client and server (AbortSignal.timeout(15000)) to prevent hanging worker threads."
+
+Q18: How does the public review feed differ from club reviews?
+Student Answer: "Club reviews are only visible to members of the same club, whereas public reviews can be viewed by anyone on the platform."
+Technical Follow-up: "Migration 202609090002_public_reviews.sql added an is_public column and policy reviews_read_public which ORs with the shares_club() policy."
+
+Q19: Explain the purpose of app/u/[id]/page.tsx.
+Student Answer: "It is a shareable public profile page showing a specific user's avatar, username, and public film reviews."
+Technical Follow-up: "It is a server component that fetches from Supabase REST with revalidate: 60 cache tags and renders custom SEO metadata."
+
+Q20: What parameters are passed to TMDB for streaming availability?
+Student Answer: "The movie ID is passed to /movie/{id}/watch/providers and /movie/{id}/release_dates."
+Technical Follow-up: "The route handler filters by region IN (India), extracts flatrate, free, ads, rent, and buy arrays, and maps logos to TMDB's image CDN."
+
+
+--- 10 DIFFICULT / TRICKY QUESTIONS ---
+
+Q21: How does Row Level Security (RLS) prevent infinite recursion in public.memberships?
+Student Answer: "By using a security definer helper function instead of querying the memberships table directly inside the policy."
+Technical Follow-up: "If a policy on memberships queried memberships, PostgreSQL would re-evaluate the policy infinitely. is_club_member is defined with SECURITY DEFINER SET search_path = '', bypassing the RLS evaluation loop."
+
+Q22: Why did Afterframe transition from Cloudflare D1 to Supabase?
+Student Answer: "Supabase provided built-in auth, Row Level Security, and relational PostgreSQL capabilities needed for private film clubs."
+Technical Follow-up: "The initial Cloudflare D1 (SQLite) prototype required manual user tracking and lacked row-level authorization. Supabase's RLS engine allows defining cryptographic permissions (auth.uid()) in SQL."
+
+Q23: How does the backend prevent a user from forging a recommendation on behalf of someone else?
+Student Answer: "The database checks that sender_id equals the authenticated user's ID and that both users belong to the specified club."
+Technical Follow-up: "Policy recommendations_insert enforces:
+with check(sender_id = (select auth.uid()) and public.receiver_in_club(club_id, receiver_id) and not is_read)."
+
+Q24: What prevents unauthorized users from marking someone else's recommendation as read?
+Student Answer: "The update policy for recommendations only allows the receiver_id to update the is_read column."
+Technical Follow-up: "Policy recommendations_read_receipt specifies using (receiver_id = auth.uid()) and column permissions grant update(is_read) exclusively."
+
+Q25: How does Google OAuth work without client libraries?
+Student Answer: "Clicking 'Continue with Google' redirects to Supabase's /auth/v1/authorize?provider=google. Supabase redirects back with tokens in the URL hash, which the client POSTs to /api/auth."
+Technical Follow-up: "In app/home-client.tsx, useEffect detects window.location.hash with access_token=, POSTs to /api/auth with action: 'oauthSession', and saves HttpOnly cookies."
+
+Q26: Explain the difference between Prefer: resolution=merge-duplicates and resolution=ignore-duplicates.
+Student Answer: "merge-duplicates performs an UPSERT (updates existing record), while ignore-duplicates skips insertion if the record already exists."
+Technical Follow-up: "reviews uses merge-duplicates so re-reviewing updates the rating/text. watchlist uses ignore-duplicates so re-saving doesn't overwrite."
+
+Q27: How does app/api/chat/route.ts prevent slow TMDB queries from stalling Gemini responses?
+Student Answer: "It uses Promise.race with a 6-second timeout promise."
+Technical Follow-up: "All TMDB searches run concurrently via Promise.all(), raced against a 6000ms deadline promise. If TMDB is slow, the endpoint still returns Gemini's text reply without timing out."
+
+Q28: How does the database automatically create a profile on signup?
+Student Answer: "A PostgreSQL trigger executes a PL/pgSQL function on auth.users whenever a row is inserted."
+Technical Follow-up: "Trigger afterframe_auth_profile fires AFTER INSERT ON auth.users, calling create_film_profile(), which inserts into public.profiles with the username."
+
+Q29: What happens if SUPABASE_PUBLISHABLE_KEY is accidentally configured with a secret service role key?
+Student Answer: "The application immediately throws an error and halts to protect user data."
+Technical Follow-up: "In lib/supabase.ts: `if (key.startsWith('sb_secret_')) throw new Error(...)`. This prevents bypassing Row Level Security with administrative keys."
+
+Q30: Why is Cache-Control: 'no-store' set on /api/social and /api/auth?
+Student Answer: "To prevent browsers or intermediate proxies from caching sensitive, user-specific data like reviews, watchlists, and sessions."
+Technical Follow-up: "Edge servers or browser caches might serve stale user sessions or leak private club messages across different visitors on shared computers."
+
+
+================================================================================
+18. TWO-DAY PRIORITIZED LEARNING ROADMAP
+================================================================================
+
+DAY 1: Core Architecture & Data Flow (Must Know)
+- Morning (Hours 1–4):
+  * Trace Startup Flow: npm run dev -> layout.tsx -> page.tsx -> home-client.tsx.
+  * Trace Movie Search Flow: typing query -> catalogUrl -> TMDB -> visible.map(card).
+  * Study API proxying in app/api/catalog/route.ts and lib/server.ts.
+- Afternoon (Hours 5–8):
+  * Study Supabase Database Schema in supabase/migrations/202609080001_afterframe.sql.
+  * Understand Authentication: lib/supabase.ts and app/api/auth/route.ts (cookies, JWT, refresh).
+  * Study Film Club & Recommendation data flow in app/api/social/route.ts.
+
+DAY 2: AI, Streaming Data & Viva Rehearsal (Should Know & Practice)
+- Morning (Hours 9–12):
+  * Study Gemini Projectionist in app/api/chat/route.ts and lib/gemini.ts (entity extraction).
+  * Review Where to Watch in app/api/catalog/providers/route.ts (JustWatch logic).
+  * Try Hands-On Tasks 1, 2, and 4.
+- Afternoon (Hours 13–16):
+  * Practice answering all 30 Viva questions out loud using the student-style answers.
+  * Review the Final Cheat Sheet.
+
+
+================================================================================
+19. FINAL ONE-PAGE VIVA CHEAT SHEET
+================================================================================
+
+- TECH STACK: React 19, Vinext (Vite SSR for Next.js App Router), Cloudflare Workers,
+  Supabase PostgreSQL, Google Gemini (gemini-3.5-flash-lite), TMDB API, JustWatch.
+- ARCHITECTURE: Single-page interactive client (app/home-client.tsx) backed by
+  Next.js Server Route Handlers (/api/*) proxying external APIs and Supabase PostgREST.
+- APIS:
+  * TMDB: Search, popular, now playing, upcoming, genres, release dates.
+  * JustWatch (via TMDB): Streaming, rental, and digital release availability.
+  * Google Gemini: Projectionist conversational companion & JSON movie extractor.
+- DATABASE (Supabase PostgreSQL):
+  * profiles: User usernames and avatars.
+  * clubs: Film circles with UUID join_code.
+  * memberships: Junction table for club members.
+  * reviews: Ratings (1-5), theatre verdicts, likes, public/private toggle.
+  * recommendations: Direct recommendations sent to club peers with read receipts.
+  * watchlist: Personal saved films.
+- SECURITY:
+  * HttpOnly, SameSite cookies (afterframe_access, afterframe_refresh).
+  * Database Row Level Security (RLS) ensures users can only read data from clubs they belong to.
+  * API keys are server-only secrets; client requests are proxied with Origin verification.
+
+10 CRITICAL THINGS TO REMEMBER FOR YOUR VIVA:
+1. The database is PostgreSQL on Supabase with Row Level Security (NOT MongoDB/Firebase).
+2. API keys are on the server; the frontend only calls internal /api/* routes.
+3. Session cookies are HttpOnly to prevent token theft via XSS.
+4. The Projectionist uses two Gemini calls: Call 1 for conversation, Call 2 for JSON movie extraction.
+5. Where to Watch data comes from TMDB watch providers, powered by JustWatch for region India (IN).
+6. Curated Fallback: If TMDB has no key or fails, the app uses lib/movies.ts (8 curated films).
+7. Theatre Verdict separates film quality from screen preference ('theatre', 'home', 'either').
+8. Film clubs are joined using UUID join codes via stored procedure join_film_club(code).
+9. State is managed with React useState in HomeClient (no Redux or Context Provider).
+10. Deployment runs on Cloudflare Workers edge compute using Vinext.
+================================================================================
